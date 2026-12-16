@@ -5,10 +5,12 @@ using the OpenSubtitles REST API. It searches subtitles for movies and episodes
 and downloads the selected file through the API's returned link. It does not
 impose its own download-count cap; OpenSubtitles account allowances and API
 rules still apply. It is not the official Scryer OpenSubtitles provider.
-If an exact hash or IMDb search returns no candidates, it retries using the
-title and up to three Scryer-provided title candidates or aliases, without
-those exact-match filters. Portuguese searches include both Portugal and
-Brazil variants while preserving the language reported by OpenSubtitles.
+When a title is available, searches use it without additional hash, IMDb, or
+year filters to avoid over-constraining the query; a single OpenSubtitles
+search request is made per Scryer search. If no usable title is available,
+the plugin uses the available exact identifiers. Portuguese searches include both
+Portugal and Brazil variants while preserving the language reported by
+OpenSubtitles.
 
 ## Setup
 
