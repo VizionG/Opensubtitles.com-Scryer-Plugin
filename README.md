@@ -29,6 +29,12 @@ which it caches in Scryer's plugin state. It never stores the account password
 or API key in plugin state, automates account creation, rotates keys, or evades
 service allowances.
 
+The plugin emits debug diagnostics for API request status, search criteria and
+result counts, session-cache use, and completed downloads. Search titles are
+redacted; credentials, authorization tokens, and response bodies are not
+logged. View Scryer's plugin logs or include diagnostics after one failed
+search to troubleshoot provider behavior.
+
 ## Build in GitHub Actions
 
 The **Build Scryer plugin** workflow runs on pushes and pull requests targeting

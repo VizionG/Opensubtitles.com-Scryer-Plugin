@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
+use scryer_plugin_pdk::log::{self, LogLevel};
 use scryer_plugin_pdk::plugin_error;
 use scryer_plugin_pdk::runtime::{self, PluginHttpRequest, PluginHttpResponse};
 use scryer_plugin_sdk::command::{PluginSubtitleCommand, PluginSubtitleCommandResult};
@@ -115,7 +116,11 @@ fn descriptor() -> PluginDescriptor {
 async fn handle_subtitle_command(command: PluginSubtitleCommand) -> PluginSubtitleCommandResult {
     match command {
         PluginSubtitleCommand::ValidateConfig(_) => {
-            let response = match validate_config().await {
+            let result = validate_config().await;
+            if let Err(error) = &result {
+                log_error("configuration validation", error);
+            }
+            let response = match result {
                 Ok(()) => SubtitlePluginValidateConfigResponse {
                     status: SubtitleValidateConfigStatus::Valid,
                     message: None,
@@ -137,10 +142,18 @@ async fn handle_subtitle_command(command: PluginSubtitleCommand) -> PluginSubtit
             PluginSubtitleCommandResult::ValidateConfig(PluginResult::Ok(response))
         }
         PluginSubtitleCommand::Search(request) => {
-            PluginSubtitleCommandResult::Search(in_band(search(&request).await))
+            let result = search(&request).await;
+            if let Err(error) = &result {
+                log_error("search", error);
+            }
+            PluginSubtitleCommandResult::Search(in_band(result))
         }
         PluginSubtitleCommand::Download(request) => {
-            PluginSubtitleCommandResult::Download(in_band(download(request).await))
+            let result = download(request).await;
+            if let Err(error) = &result {
+                log_error("download", error);
+            }
+            PluginSubtitleCommandResult::Download(in_band(result))
         }
         PluginSubtitleCommand::Generate(_) => {
             PluginSubtitleCommandResult::Generate(PluginResult::Err(failure(
@@ -168,18 +181,37 @@ fn failure(code: PluginErrorCode, message: &'static str) -> PluginError {
     plugin_error(code, message).build()
 }
 
+fn log_event(level: LogLevel, message: impl AsRef<str>) {
+    log::log(level, &format!("opensubs: {}", message.as_ref()));
+}
+
+fn log_error(operation: &str, error: &PluginError) {
+    log_event(
+        LogLevel::Warn,
+        format!(
+            "{operation} failed ({:?}): {}",
+            error.code, error.public_message
+        ),
+    );
+}
+
 fn required_config(key: &str) -> Result<String, PluginError> {
-    runtime::config_get(key)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
+    match runtime::config_get(key).filter(|value| !value.trim().is_empty()) {
+        Some(value) => Ok(value),
+        None => {
+            log_event(
+                LogLevel::Warn,
+                format!("required configuration field '{key}' is missing"),
+            );
             let message = match key {
                 "api_key" => "OpenSubtitles requires an API key.",
                 "username" => "OpenSubtitles requires an account username.",
                 "password" => "OpenSubtitles requires an account password.",
                 _ => "An OpenSubtitles configuration value is missing.",
             };
-            failure(PluginErrorCode::InvalidConfig, message)
-        })
+            Err(failure(PluginErrorCode::InvalidConfig, message))
+        }
+    }
 }
 
 async fn validate_config() -> Result<(), PluginError> {
@@ -217,8 +249,10 @@ async fn login() -> Result<String, PluginError> {
     let username = required_config("username")?.trim().to_owned();
     let password = required_config("password")?;
     if let Some(session) = cached_session(&username) {
+        log_event(LogLevel::Debug, "using cached OpenSubtitles session");
         return Ok(session.token);
     }
+    log_event(LogLevel::Debug, "requesting an OpenSubtitles session");
     let body = serde_json::to_vec(&LoginRequest { username, password }).map_err(|_| {
         failure(
             PluginErrorCode::Permanent,
@@ -302,19 +336,37 @@ async fn send_api(
     if let Some(token) = token {
         headers.insert("authorization".into(), format!("Bearer {token}"));
     }
-    runtime::http(PluginHttpRequest {
+    let path = url.path().to_owned();
+    log_event(LogLevel::Debug, format!("HTTP {method} {path} started"));
+    match runtime::http(PluginHttpRequest {
         url: url.into(),
         method: Some(method.into()),
         headers,
         body,
     })
     .await
-    .map_err(|_| {
-        failure(
-            PluginErrorCode::Temporary,
-            "The OpenSubtitles HTTPS request failed.",
-        )
-    })
+    {
+        Ok(response) => {
+            log_event(
+                LogLevel::Debug,
+                format!(
+                    "HTTP {method} {path} completed with status {}",
+                    response.status
+                ),
+            );
+            Ok(response)
+        }
+        Err(_) => {
+            log_event(
+                LogLevel::Warn,
+                format!("HTTP {method} {path} failed at the transport layer"),
+            );
+            Err(failure(
+                PluginErrorCode::Temporary,
+                "The OpenSubtitles HTTPS request failed.",
+            ))
+        }
+    }
 }
 
 async fn authenticated_api_request(
@@ -328,6 +380,10 @@ async fn authenticated_api_request(
     if response.status != 401 {
         return Ok(response);
     }
+    log_event(
+        LogLevel::Warn,
+        "OpenSubtitles rejected the cached session; refreshing it once",
+    );
     clear_session(&token);
     let refreshed_token = login().await?;
     send_api(method, url, body, &api_key, Some(&refreshed_token)).await
@@ -344,28 +400,51 @@ async fn send_download(url: Url) -> Result<PluginHttpResponse, PluginError> {
             "OpenSubtitles returned an unsupported download URL.",
         ));
     }
-    runtime::http(PluginHttpRequest {
+    log_event(LogLevel::Debug, "subtitle file download request started");
+    match runtime::http(PluginHttpRequest {
         url: url.into(),
         method: Some("GET".into()),
         headers: BTreeMap::from([("user-agent".into(), USER_AGENT.into())]),
         body: Vec::new(),
     })
     .await
-    .map_err(|_| {
-        failure(
-            PluginErrorCode::Temporary,
-            "The OpenSubtitles download request failed.",
-        )
-    })
+    {
+        Ok(response) => {
+            log_event(
+                LogLevel::Debug,
+                format!(
+                    "subtitle file download request completed with status {}",
+                    response.status
+                ),
+            );
+            Ok(response)
+        }
+        Err(_) => {
+            log_event(
+                LogLevel::Warn,
+                "subtitle file download failed at the transport layer",
+            );
+            Err(failure(
+                PluginErrorCode::Temporary,
+                "The OpenSubtitles download request failed.",
+            ))
+        }
+    }
 }
 
 fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, PluginError> {
     match response.status {
         200..=299 => Ok(response),
-        401 | 403 => Err(failure(
-            PluginErrorCode::AuthFailed,
-            "OpenSubtitles rejected the API key or request.",
-        )),
+        401 | 403 => {
+            log_event(
+                LogLevel::Warn,
+                format!("OpenSubtitles returned HTTP {}", response.status),
+            );
+            Err(failure(
+                PluginErrorCode::AuthFailed,
+                "OpenSubtitles rejected the API key or request.",
+            ))
+        }
         429 => {
             let seconds = response
                 .headers
@@ -374,6 +453,10 @@ fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, P
                 .and_then(|(_, value)| value.parse::<i64>().ok())
                 .filter(|seconds| *seconds > 0)
                 .unwrap_or(60);
+            log_event(
+                LogLevel::Warn,
+                format!("OpenSubtitles rate-limited the request; retry_after_seconds={seconds}"),
+            );
             Err(plugin_error(
                 PluginErrorCode::RateLimited,
                 "OpenSubtitles rate-limited this request.",
@@ -381,14 +464,26 @@ fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, P
             .retry_after_seconds(seconds)
             .build())
         }
-        500..=599 => Err(failure(
-            PluginErrorCode::UpstreamUnavailable,
-            "The OpenSubtitles API is temporarily unavailable.",
-        )),
-        _ => Err(failure(
-            PluginErrorCode::Permanent,
-            "OpenSubtitles rejected the request or the account allowance is unavailable.",
-        )),
+        500..=599 => {
+            log_event(
+                LogLevel::Warn,
+                format!("OpenSubtitles returned HTTP {}", response.status),
+            );
+            Err(failure(
+                PluginErrorCode::UpstreamUnavailable,
+                "The OpenSubtitles API is temporarily unavailable.",
+            ))
+        }
+        _ => {
+            log_event(
+                LogLevel::Warn,
+                format!("OpenSubtitles returned HTTP {}", response.status),
+            );
+            Err(failure(
+                PluginErrorCode::Permanent,
+                "OpenSubtitles rejected the request or the account allowance is unavailable.",
+            ))
+        }
     }
 }
 
@@ -418,17 +513,49 @@ async fn search(
     request: &SubtitlePluginSearchRequest,
 ) -> Result<SubtitlePluginSearchResponse, PluginError> {
     let Some(url) = search_url(request)? else {
+        log_event(
+            LogLevel::Debug,
+            "search skipped: no usable title or exact identifiers were supplied",
+        );
         return Ok(SubtitlePluginSearchResponse::default());
     };
+    log_event(
+        LogLevel::Debug,
+        format!("search request: {}", search_log_summary(&url)),
+    );
     let response = authenticated_api_request("GET", url, Vec::new()).await?;
     let response = require_success(response)?;
     let found: SearchResponse = decode_json(&response.body)?;
+    let api_entries = found.data.len();
     let results = found
         .data
         .into_iter()
         .flat_map(|subtitle| candidates(subtitle, request))
         .collect();
+    log_event(
+        LogLevel::Debug,
+        format!(
+            "search completed: api_entries={api_entries}, candidates={}",
+            results.len()
+        ),
+    );
     Ok(SubtitlePluginSearchResponse { results })
+}
+
+fn search_log_summary(url: &Url) -> String {
+    let criteria = url
+        .query_pairs()
+        .map(|(name, value)| match name.as_ref() {
+            "query" => format!("query=<redacted:{} bytes>", value.len()),
+            "languages" | "type" | "season_number" | "episode_number" | "year" => {
+                format!("{name}={value}")
+            }
+            "moviehash" | "imdb_id" | "parent_imdb_id" => format!("{name}=present"),
+            _ => format!("{name}=present"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}?{criteria}", url.path())
 }
 
 fn search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, PluginError> {
@@ -768,6 +895,13 @@ async fn download(
             "OpenSubtitles returned an unsupported subtitle format.",
         )
     })?;
+    log_event(
+        LogLevel::Debug,
+        format!(
+            "subtitle download completed: format={format}, bytes={}",
+            content.len()
+        ),
+    );
     Ok(SubtitlePluginDownloadResponse {
         content_base64: STANDARD.encode(content),
         format,
@@ -1030,6 +1164,21 @@ mod tests {
         assert!(!parameters.contains_key("moviehash"));
         assert!(!parameters.contains_key("imdb_id"));
         assert!(!parameters.contains_key("year"));
+    }
+
+    #[test]
+    fn search_debug_summary_redacts_title_and_exact_identifier_values() {
+        let url = Url::parse(
+            "https://api.opensubtitles.com/api/v1/subtitles?query=private%20title&languages=por%2Cpob&imdb_id=1234567",
+        )
+        .unwrap();
+        let summary = search_log_summary(&url);
+
+        assert!(summary.contains("query=<redacted:13 bytes>"));
+        assert!(summary.contains("languages=por,pob"));
+        assert!(summary.contains("imdb_id=present"));
+        assert!(!summary.contains("private"));
+        assert!(!summary.contains("1234567"));
     }
 
     #[test]
