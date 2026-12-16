@@ -33,7 +33,7 @@ scryer_plugin_pdk::scryer_subtitle_component_main!(
 );
 
 const API_BASE: &str = "https://api.opensubtitles.com/api/v1/";
-const USER_AGENT: &str = concat!("scryer-opensubtitles/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("scryer-opensubs/", env!("CARGO_PKG_VERSION"));
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 400;
@@ -46,15 +46,15 @@ const LANGUAGES: &[&str] = &[
 
 fn descriptor() -> PluginDescriptor {
     PluginDescriptor {
-        id: "opensubtitles".into(),
-        name: "OpenSubtitles".into(),
+        id: "opensubs".into(),
+        name: "OpenSubs Community".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         sdk_version: SDK_VERSION.into(),
         sdk_constraint: current_sdk_constraint(),
         socket_permissions: vec![],
         settings: vec![],
         provider: ProviderDescriptor::Subtitle(SubtitleDescriptor {
-            provider_type: "opensubtitles".into(),
+            provider_type: "opensubs".into(),
             provider_aliases: vec![],
             config_fields: vec![ConfigFieldDef {
                 key: "api_key".into(),

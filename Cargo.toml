@@ -1,13 +1,13 @@
 [package]
-name = "scryer-opensubtitles"
+name = "scryer-opensubs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
-description = "OpenSubtitles subtitle provider for Scryer"
+description = "Community OpenSubtitles subtitle provider for Scryer"
 
 [package.metadata.scryer]
-plugin_id = "opensubtitles"
+plugin_id = "opensubs"
 min_scryer_version = "0.23.3"
 
 [lib]

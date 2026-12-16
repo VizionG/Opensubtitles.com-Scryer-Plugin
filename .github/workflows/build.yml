@@ -41,16 +41,16 @@ jobs:
           sudo apt-get install --yes zstd
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           mkdir -p dist
-          artifact="scryer-plugin-opensubtitles-${version}.wasm.zst"
+          artifact="scryer-plugin-opensubs-${version}.wasm.zst"
           zstd -19 --force \
-            "target/wasm32-wasip2/plugin-release/scryer_opensubtitles.wasm" \
+            "target/wasm32-wasip2/plugin-release/scryer_opensubs.wasm" \
             -o "dist/${artifact}"
           echo "artifact=${artifact}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Scryer plugin artifact
         uses: actions/upload-artifact@v4
         with:
-          name: scryer-opensubtitles-${{ github.sha }}
+          name: scryer-opensubs-${{ github.sha }}
           path: dist/${{ steps.package.outputs.artifact }}
           if-no-files-found: error
           retention-days: 30
