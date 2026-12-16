@@ -44,7 +44,7 @@ jobs:
           artifact="scryer-plugin-opensubtitles-${version}.wasm.zst"
           zstd -19 --force \
             "target/wasm32-wasip2/plugin-release/scryer_opensubtitles.wasm" \
-            --output "dist/${artifact}"
+            -o "dist/${artifact}"
           echo "artifact=${artifact}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Scryer plugin artifact
