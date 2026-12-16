@@ -1,0 +1,56 @@
+name: Build Scryer plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust and the WASI target
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: wasm32-wasip2
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run unit tests
+        run: cargo test --locked --lib
+
+      - name: Build WASM component
+        run: cargo build --locked --profile plugin-release --target wasm32-wasip2
+
+      - name: Package Scryer upload
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes zstd
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          mkdir -p dist
+          artifact="scryer-plugin-opensubtitles-${version}.wasm.zst"
+          zstd -19 --force \
+            "target/wasm32-wasip2/plugin-release/scryer_opensubtitles.wasm" \
+            --output "dist/${artifact}"
+          echo "artifact=${artifact}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Scryer plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scryer-opensubtitles-${{ github.sha }}
+          path: dist/${{ steps.package.outputs.artifact }}
+          if-no-files-found: error
+          retention-days: 30

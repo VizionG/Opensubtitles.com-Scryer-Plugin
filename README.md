@@ -20,7 +20,20 @@ The API key is configured in Scryer, not embedded in the plugin. Search and
 download requests use the official API key flow; the plugin does not automate
 account creation, rotate keys, or evade service allowances.
 
-## Build and test
+## Build in GitHub Actions
+
+The **Build Scryer plugin** workflow runs on pushes and pull requests targeting
+`main`, or on demand from the repository's **Actions** tab. It checks
+formatting, runs the unit tests, builds the WASM component, and uploads a
+`.wasm.zst` artifact for 30 days.
+
+To get a build, open **Actions → Build Scryer plugin**, select a successful
+run, and download the `scryer-opensubtitles-<commit>` artifact. Extract the
+downloaded artifact ZIP to get the `.wasm.zst` file, then upload that file in
+Scryer under **Settings → Plugins**. The first run starts after this workflow
+is pushed to `main`.
+
+## Build locally
 
 Requires Rust 1.97.1 or later and the `wasm32-wasip2` target.
 
