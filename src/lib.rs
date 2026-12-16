@@ -463,9 +463,9 @@ fn candidates(
     let mut match_hints = Vec::new();
     if let Some(detail) = detail {
         let wanted_id = if is_episode {
-            request.series_imdb_id.as_deref().and_then(imdb_id)
+            imdb_id(request.series_imdb_id.as_deref())
         } else {
-            request.imdb_id.as_deref().and_then(imdb_id)
+            imdb_id(request.imdb_id.as_deref())
         };
         let found_id = if is_episode {
             detail.parent_imdb_id.as_ref().or(detail.imdb_id.as_ref())
