@@ -527,7 +527,7 @@ async fn search(
     let response = require_success(response)?;
     let found: SearchResponse = decode_json(&response.body)?;
     let api_entries = found.data.len();
-    let results = found
+    let results: Vec<SubtitlePluginCandidate> = found
         .data
         .into_iter()
         .flat_map(|subtitle| candidates(subtitle, request))
