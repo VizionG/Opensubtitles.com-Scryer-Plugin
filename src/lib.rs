@@ -226,11 +226,8 @@ async fn login() -> Result<String, PluginError> {
         )
     })?;
     let response = send_api("POST", api_url("login")?, body, &api_key, None).await?;
-    if matches!(response.status, 401 | 403) {
-        return Err(failure(
-            PluginErrorCode::AuthFailed,
-            "OpenSubtitles rejected the API key, username, or password.",
-        ));
+    if let Some(error) = login_rejection(response.status) {
+        return Err(error);
     }
     let response = require_success(response)?;
     let login: LoginResponse = decode_json(&response.body)?;
@@ -250,6 +247,19 @@ async fn login() -> Result<String, PluginError> {
         runtime::state_cas(SESSION_STATE_KEY, previous, Some(encoded));
     }
     Ok(login.token)
+}
+
+fn login_rejection(status: u16) -> Option<PluginError> {
+    let message = match status {
+        401 => {
+            "OpenSubtitles returned HTTP 401 during sign-in. Verify the account username and password."
+        }
+        403 => {
+            "OpenSubtitles returned HTTP 403 during sign-in. Verify the API key and User-Agent authorization."
+        }
+        _ => return None,
+    };
+    Some(failure(PluginErrorCode::AuthFailed, message))
 }
 
 #[derive(Serialize)]
@@ -846,6 +856,23 @@ mod tests {
             serde_json::from_str(r#"{"token":"test-token","user":{"user_id":42},"status":200}"#)
                 .unwrap();
         assert_eq!(response.token, "test-token");
+    }
+
+    #[test]
+    fn reports_login_authentication_and_api_authorization_separately() {
+        let unauthorized = login_rejection(401).unwrap();
+        assert!(unauthorized.public_message.contains("HTTP 401"));
+        assert!(
+            unauthorized
+                .public_message
+                .contains("username and password")
+        );
+
+        let forbidden = login_rejection(403).unwrap();
+        assert!(forbidden.public_message.contains("HTTP 403"));
+        assert!(forbidden.public_message.contains("API key and User-Agent"));
+
+        assert!(login_rejection(500).is_none());
     }
 
     #[test]
