@@ -462,7 +462,9 @@ fn search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, Plug
     if !languages.is_empty() {
         parameters.push(("languages", languages));
     }
-    if !title.is_empty() {
+    // OpenSubtitles recommends exact IMDb lookups without a text query; combining
+    // both can over-constrain the search and suppress otherwise valid results.
+    if !title.is_empty() && imdb.is_none() {
         parameters.push(("query", title.to_lowercase()));
     }
     if let Some(hash) = movie_hash {
@@ -975,6 +977,20 @@ mod tests {
         assert_eq!(parameters.get("season_number").unwrap(), "2");
         assert_eq!(parameters.get("episode_number").unwrap(), "5");
         assert_eq!(parameters.get("languages").unwrap(), "eng,spa");
+        assert!(!parameters.contains_key("query"));
+    }
+
+    #[test]
+    fn uses_title_query_when_an_imdb_id_is_unavailable() {
+        let request: SubtitlePluginSearchRequest = serde_json::from_value(serde_json::json!({
+            "title": "The Matrix",
+            "media_kind": "movie",
+            "languages": ["eng"]
+        }))
+        .unwrap();
+        let url = search_url(&request).unwrap().unwrap();
+        let parameters = url.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(parameters.get("query").unwrap(), "the matrix");
     }
 
     #[test]
