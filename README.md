@@ -1,0 +1,40 @@
+# OpenSubtitles provider for Scryer
+
+A Scryer subtitle provider backed by the official OpenSubtitles REST API. It
+searches subtitles for movies and episodes and downloads the selected file
+through the download link returned by the API. It does not impose its own
+download-count cap; OpenSubtitles account allowances and API rules still apply.
+
+## Setup
+
+1. Create an OpenSubtitles API key using the [OpenSubtitles API portal](https://www.opensubtitles.com/en/consumers).
+2. Build the plugin, then compress the WASM component with `zstd`, or download
+   a release asset if one has been published.
+3. In Scryer, go to **Settings → Plugins** and upload the `.wasm.zst` file.
+4. In **Settings → Subtitles**, add an **OpenSubtitles** provider and enter
+   the API key.
+5. Enable the provider for movies and/or series and choose the subtitle
+   languages you want.
+
+The API key is configured in Scryer, not embedded in the plugin. Search and
+download requests use the official API key flow; the plugin does not automate
+account creation, rotate keys, or evade service allowances.
+
+## Build and test
+
+Requires Rust 1.97.1 or later and the `wasm32-wasip2` target.
+
+```powershell
+rustup target add wasm32-wasip2
+cargo test --locked --lib
+cargo build --locked --profile plugin-release --target wasm32-wasip2
+```
+
+The component is written to
+`target/wasm32-wasip2/plugin-release/scryer_opensubtitles.wasm`.
+To produce an uploadable component file with the Zstandard CLI:
+
+```powershell
+New-Item -ItemType Directory -Force dist
+zstd -19 -o dist\scryer-plugin-opensubtitles-0.1.0.wasm.zst target\wasm32-wasip2\plugin-release\scryer_opensubtitles.wasm
+```

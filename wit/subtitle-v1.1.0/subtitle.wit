@@ -1,0 +1,15 @@
+package scryer:subtitle@1.1.0;
+
+world subtitle-provider {
+  import scryer:host/services@1.0.0;
+  import scryer:runtime/host@1.0.0;
+
+  enum invocation-error {
+    failed,
+    cancelled,
+    invalid-response,
+  }
+
+  export describe: func() -> list<u8>;
+  export process: async func(request: list<u8>) -> result<list<u8>, invocation-error>;
+}

@@ -1,0 +1,859 @@
+use std::collections::BTreeMap;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use flate2::read::GzDecoder;
+use scryer_plugin_pdk::plugin_error;
+use scryer_plugin_pdk::runtime::{self, PluginHttpRequest, PluginHttpResponse};
+use scryer_plugin_sdk::command::{PluginSubtitleCommand, PluginSubtitleCommandResult};
+use scryer_plugin_sdk::{
+    ConfigFieldDef, ConfigFieldType, PluginDescriptor, PluginError, PluginErrorCode, PluginResult,
+    ProviderDescriptor, SDK_VERSION, SubtitleCapabilities, SubtitleDescriptor, SubtitleMatchHint,
+    SubtitleMatchHintKind, SubtitlePluginCandidate, SubtitlePluginDownloadRequest,
+    SubtitlePluginDownloadResponse, SubtitlePluginSearchRequest, SubtitlePluginSearchResponse,
+    SubtitlePluginValidateConfigResponse, SubtitleProviderMode, SubtitleQueryMediaKind,
+    SubtitleValidateConfigStatus, current_sdk_constraint,
+};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use url::Url;
+
+wit_bindgen::generate!({
+    world: "scryer:subtitle/subtitle-provider@1.1.0",
+    path: [
+        "wit/host-v1.0.0",
+        "wit/runtime-v1.0.0",
+        "wit/subtitle-v1.1.0",
+    ],
+    generate_all,
+});
+
+scryer_plugin_pdk::scryer_subtitle_component_main!(
+    descriptor = descriptor,
+    handler = handle_subtitle_command,
+);
+
+const API_BASE: &str = "https://api.opensubtitles.com/api/v1/";
+const USER_AGENT: &str = concat!("scryer-opensubtitles/", env!("CARGO_PKG_VERSION"));
+const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUERY_BYTES: usize = 400;
+const LANGUAGES: &[&str] = &[
+    "ara", "bos", "bul", "cat", "chi", "hrv", "cze", "dan", "dut", "eng", "est", "fin", "fre",
+    "ger", "gre", "heb", "hin", "hun", "ice", "ind", "ita", "jpn", "kor", "lav", "lit", "mac",
+    "may", "nor", "per", "pol", "por", "pob", "rum", "rus", "scc", "sin", "slo", "spa", "swe",
+    "tam", "tel", "tha", "tur", "ukr", "urd", "vie",
+];
+
+fn descriptor() -> PluginDescriptor {
+    PluginDescriptor {
+        id: "opensubtitles".into(),
+        name: "OpenSubtitles".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        sdk_version: SDK_VERSION.into(),
+        sdk_constraint: current_sdk_constraint(),
+        socket_permissions: vec![],
+        settings: vec![],
+        provider: ProviderDescriptor::Subtitle(SubtitleDescriptor {
+            provider_type: "opensubtitles".into(),
+            provider_aliases: vec![],
+            config_fields: vec![ConfigFieldDef {
+                key: "api_key".into(),
+                label: "OpenSubtitles API key".into(),
+                field_type: ConfigFieldType::Password,
+                required: true,
+                ..Default::default()
+            }],
+            default_base_url: None,
+            allowed_hosts: [
+                "api.opensubtitles.com",
+                "dl.opensubtitles.com",
+                "www.opensubtitles.com",
+                "opensubtitles.com",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            capabilities: SubtitleCapabilities {
+                mode: SubtitleProviderMode::Catalog,
+                supported_media_kinds: vec![
+                    SubtitleQueryMediaKind::Movie,
+                    SubtitleQueryMediaKind::Episode,
+                ],
+                recommended_facets: vec!["movie".into(), "series".into()],
+                supports_hash_lookup: true,
+                supports_forced: false,
+                supports_hearing_impaired: true,
+                supports_ai_translated: false,
+                supports_machine_translated: false,
+                supported_languages: LANGUAGES
+                    .iter()
+                    .map(|language| (*language).into())
+                    .collect(),
+                sync: None,
+            },
+        }),
+    }
+}
+
+async fn handle_subtitle_command(command: PluginSubtitleCommand) -> PluginSubtitleCommandResult {
+    match command {
+        PluginSubtitleCommand::ValidateConfig(_) => {
+            let response = match validate_config().await {
+                Ok(()) => SubtitlePluginValidateConfigResponse {
+                    status: SubtitleValidateConfigStatus::Valid,
+                    message: None,
+                    retry_after_seconds: None,
+                },
+                Err(error) => SubtitlePluginValidateConfigResponse {
+                    status: match error.code {
+                        PluginErrorCode::InvalidConfig => {
+                            SubtitleValidateConfigStatus::InvalidConfig
+                        }
+                        PluginErrorCode::AuthFailed => SubtitleValidateConfigStatus::AuthFailed,
+                        PluginErrorCode::RateLimited => SubtitleValidateConfigStatus::RateLimited,
+                        _ => SubtitleValidateConfigStatus::Unreachable,
+                    },
+                    message: Some(error.public_message),
+                    retry_after_seconds: error.retry_after_seconds,
+                },
+            };
+            PluginSubtitleCommandResult::ValidateConfig(PluginResult::Ok(response))
+        }
+        PluginSubtitleCommand::Search(request) => {
+            PluginSubtitleCommandResult::Search(in_band(search(&request).await))
+        }
+        PluginSubtitleCommand::Download(request) => {
+            PluginSubtitleCommandResult::Download(in_band(download(request).await))
+        }
+        PluginSubtitleCommand::Generate(_) => {
+            PluginSubtitleCommandResult::Generate(PluginResult::Err(failure(
+                PluginErrorCode::Unsupported,
+                "OpenSubtitles does not generate subtitles.",
+            )))
+        }
+        PluginSubtitleCommand::Sync(_) => {
+            PluginSubtitleCommandResult::Sync(PluginResult::Err(failure(
+                PluginErrorCode::Unsupported,
+                "OpenSubtitles does not synchronize subtitles.",
+            )))
+        }
+    }
+}
+
+fn in_band<T>(result: Result<T, PluginError>) -> PluginResult<T> {
+    match result {
+        Ok(value) => PluginResult::Ok(value),
+        Err(error) => PluginResult::Err(error),
+    }
+}
+
+fn failure(code: PluginErrorCode, message: &'static str) -> PluginError {
+    plugin_error(code, message).build()
+}
+
+fn required_config(key: &str) -> Result<String, PluginError> {
+    runtime::config_get(key)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            failure(
+                PluginErrorCode::InvalidConfig,
+                "OpenSubtitles requires an API key.",
+            )
+        })
+}
+
+async fn validate_config() -> Result<(), PluginError> {
+    let response = send_api(
+        "GET",
+        api_url("infos/languages")?,
+        Vec::new(),
+        &required_config("api_key")?,
+    )
+    .await?;
+    require_success(response).map(|_| ())
+}
+
+fn api_url(path: &str) -> Result<Url, PluginError> {
+    Url::parse(API_BASE)
+        .and_then(|base| base.join(path))
+        .map_err(|_| {
+            failure(
+                PluginErrorCode::Permanent,
+                "The OpenSubtitles API address is invalid.",
+            )
+        })
+}
+
+async fn send_api(
+    method: &str,
+    url: Url,
+    body: Vec<u8>,
+    api_key: &str,
+) -> Result<PluginHttpResponse, PluginError> {
+    let mut headers = BTreeMap::from([
+        ("accept".into(), "application/json".into()),
+        ("api-key".into(), api_key.into()),
+        ("user-agent".into(), USER_AGENT.into()),
+    ]);
+    if !body.is_empty() {
+        headers.insert("content-type".into(), "application/json".into());
+    }
+    runtime::http(PluginHttpRequest {
+        url: url.into(),
+        method: Some(method.into()),
+        headers,
+        body,
+    })
+    .await
+    .map_err(|_| {
+        failure(
+            PluginErrorCode::Temporary,
+            "The OpenSubtitles HTTPS request failed.",
+        )
+    })
+}
+
+async fn send_download(url: Url) -> Result<PluginHttpResponse, PluginError> {
+    if !matches!(
+        url.host_str(),
+        Some("dl.opensubtitles.com" | "www.opensubtitles.com" | "opensubtitles.com")
+    ) || url.scheme() != "https"
+    {
+        return Err(failure(
+            PluginErrorCode::Permanent,
+            "OpenSubtitles returned an unsupported download URL.",
+        ));
+    }
+    runtime::http(PluginHttpRequest {
+        url: url.into(),
+        method: Some("GET".into()),
+        headers: BTreeMap::from([("user-agent".into(), USER_AGENT.into())]),
+        body: Vec::new(),
+    })
+    .await
+    .map_err(|_| {
+        failure(
+            PluginErrorCode::Temporary,
+            "The OpenSubtitles download request failed.",
+        )
+    })
+}
+
+fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, PluginError> {
+    match response.status {
+        200..=299 => Ok(response),
+        401 | 403 => Err(failure(
+            PluginErrorCode::AuthFailed,
+            "OpenSubtitles rejected the API key or request.",
+        )),
+        429 => {
+            let seconds = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+                .and_then(|(_, value)| value.parse::<i64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or(60);
+            Err(plugin_error(
+                PluginErrorCode::RateLimited,
+                "OpenSubtitles rate-limited this request.",
+            )
+            .retry_after_seconds(seconds)
+            .build())
+        }
+        500..=599 => Err(failure(
+            PluginErrorCode::UpstreamUnavailable,
+            "The OpenSubtitles API is temporarily unavailable.",
+        )),
+        _ => Err(failure(
+            PluginErrorCode::Permanent,
+            "OpenSubtitles rejected the request or the account allowance is unavailable.",
+        )),
+    }
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, PluginError> {
+    if data.len() > MAX_JSON_BYTES {
+        return Err(failure(
+            PluginErrorCode::Permanent,
+            "The OpenSubtitles API response was too large.",
+        ));
+    }
+    serde_json::from_slice(data).map_err(|_| {
+        failure(
+            PluginErrorCode::Temporary,
+            "OpenSubtitles returned an unexpected response.",
+        )
+    })
+}
+
+fn imdb_id(id: Option<&str>) -> Option<String> {
+    let id = id?.trim();
+    let digits = id.strip_prefix("tt").unwrap_or(id);
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| digits.to_owned())
+}
+
+async fn search(
+    request: &SubtitlePluginSearchRequest,
+) -> Result<SubtitlePluginSearchResponse, PluginError> {
+    let Some(url) = search_url(request)? else {
+        return Ok(SubtitlePluginSearchResponse::default());
+    };
+    let api_key = required_config("api_key")?;
+    let response = send_api("GET", url, Vec::new(), &api_key).await?;
+    let response = require_success(response)?;
+    let found: SearchResponse = decode_json(&response.body)?;
+    let results = found
+        .data
+        .into_iter()
+        .flat_map(|subtitle| candidates(subtitle, request))
+        .collect();
+    Ok(SubtitlePluginSearchResponse { results })
+}
+
+fn search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, PluginError> {
+    let title = request.title.trim();
+    if title.len() > MAX_QUERY_BYTES {
+        return Ok(None);
+    }
+    let movie_hash = request
+        .file_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
+    let imdb = match request.media_kind {
+        SubtitleQueryMediaKind::Movie => imdb_id(request.imdb_id.as_deref()),
+        SubtitleQueryMediaKind::Episode => imdb_id(request.series_imdb_id.as_deref()),
+    };
+    let has_episode_number = request.media_kind == SubtitleQueryMediaKind::Episode
+        && (request.season.is_some() || request.episode.is_some());
+    if title.is_empty() && movie_hash.is_none() && imdb.is_none() && !has_episode_number {
+        return Ok(None);
+    }
+    let mut url = api_url("subtitles")?;
+    let mut parameters = Vec::new();
+    let languages = request
+        .languages
+        .iter()
+        .filter_map(|language| normalize_language(language))
+        .collect::<Vec<_>>()
+        .join(",");
+    if !languages.is_empty() {
+        parameters.push(("languages", languages));
+    }
+    if !title.is_empty() {
+        parameters.push(("query", title.to_lowercase()));
+    }
+    if let Some(hash) = movie_hash {
+        parameters.push(("moviehash", hash));
+    }
+    match request.media_kind {
+        SubtitleQueryMediaKind::Movie => {
+            if let Some(id) = imdb {
+                parameters.push(("imdb_id", id));
+            }
+            parameters.push(("type", "movie".into()));
+        }
+        SubtitleQueryMediaKind::Episode => {
+            if let Some(id) = imdb {
+                parameters.push(("parent_imdb_id", id));
+            }
+            if let Some(season) = request.season {
+                parameters.push(("season_number", season.to_string()));
+            }
+            if let Some(episode) = request.episode {
+                parameters.push(("episode_number", episode.to_string()));
+            }
+            parameters.push(("type", "episode".into()));
+        }
+    }
+    if let Some(year) = request.year.filter(|year| *year > 0) {
+        parameters.push(("year", year.to_string()));
+    }
+    parameters.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    {
+        let mut query = url.query_pairs_mut();
+        for (name, value) in parameters {
+            query.append_pair(name, &value);
+        }
+    }
+    Ok(Some(url))
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    #[serde(default)]
+    data: Vec<SearchEntry>,
+}
+
+#[derive(Deserialize)]
+struct SearchEntry {
+    #[serde(default)]
+    attributes: SearchAttributes,
+}
+
+#[derive(Default, Deserialize)]
+struct SearchAttributes {
+    #[serde(default)]
+    language: String,
+    release: Option<String>,
+    download_count: Option<i64>,
+    hearing_impaired: Option<bool>,
+    #[serde(default)]
+    files: Vec<SearchFile>,
+    feature_details: Option<FeatureDetails>,
+    uploader: Option<Uploader>,
+}
+
+#[derive(Deserialize)]
+struct SearchFile {
+    file_id: u64,
+    file_name: String,
+}
+
+#[derive(Deserialize)]
+struct FeatureDetails {
+    feature_type: Option<String>,
+    imdb_id: Option<serde_json::Value>,
+    parent_imdb_id: Option<serde_json::Value>,
+    season_number: Option<i32>,
+    episode_number: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct Uploader {
+    name: Option<String>,
+}
+
+fn candidates(
+    entry: SearchEntry,
+    request: &SubtitlePluginSearchRequest,
+) -> Vec<SubtitlePluginCandidate> {
+    let attributes = entry.attributes;
+    let detail = attributes.feature_details.as_ref();
+    let is_episode = request.media_kind == SubtitleQueryMediaKind::Episode;
+    if let Some(detail) = detail {
+        if is_episode
+            && detail
+                .feature_type
+                .as_deref()
+                .is_some_and(|kind| !kind.to_ascii_lowercase().contains("episode"))
+        {
+            return Vec::new();
+        }
+        if let Some(season) = request.season
+            && detail
+                .season_number
+                .is_some_and(|found| i32::from(season) != found)
+        {
+            return Vec::new();
+        }
+        if let Some(episode) = request.episode
+            && detail
+                .episode_number
+                .is_some_and(|found| i32::from(episode) != found)
+        {
+            return Vec::new();
+        }
+    }
+    let Some(language) = normalize_language(&attributes.language) else {
+        return Vec::new();
+    };
+    let mut match_hints = Vec::new();
+    if let Some(detail) = detail {
+        let wanted_id = if is_episode {
+            request.series_imdb_id.as_deref().and_then(imdb_id)
+        } else {
+            request.imdb_id.as_deref().and_then(imdb_id)
+        };
+        let found_id = if is_episode {
+            detail.parent_imdb_id.as_ref().or(detail.imdb_id.as_ref())
+        } else {
+            detail.imdb_id.as_ref()
+        };
+        if wanted_id
+            .as_deref()
+            .zip(found_id)
+            .is_some_and(|(wanted, found)| numeric_id(found).as_deref() == Some(wanted))
+        {
+            match_hints.push(SubtitleMatchHint {
+                kind: if is_episode {
+                    SubtitleMatchHintKind::SeriesImdbId
+                } else {
+                    SubtitleMatchHintKind::ImdbId
+                },
+                value: None,
+            });
+        }
+        if is_episode
+            && let (Some(season), Some(episode)) = (detail.season_number, detail.episode_number)
+        {
+            match_hints.push(SubtitleMatchHint {
+                kind: SubtitleMatchHintKind::SeasonEpisode,
+                value: Some(format!("S{season:02}E{episode:02}")),
+            });
+        }
+    }
+    let uploader = attributes.uploader.and_then(|uploader| uploader.name);
+    attributes
+        .files
+        .into_iter()
+        .filter(|file| file.file_id > 0)
+        .filter_map(|file| {
+            Some(SubtitlePluginCandidate {
+                provider_file_id: serde_json::to_string(&file.file_id).ok()?,
+                language: language.clone(),
+                release_info: attributes.release.clone().or(Some(file.file_name)),
+                hearing_impaired: attributes.hearing_impaired.unwrap_or(false),
+                forced: false,
+                ai_translated: false,
+                machine_translated: false,
+                uploader: uploader.clone(),
+                download_count: attributes.download_count,
+                match_hints: match_hints.clone(),
+            })
+        })
+        .collect()
+}
+
+fn numeric_id(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_u64()
+        .map(|id| id.to_string())
+        .or_else(|| value.as_str().and_then(|id| imdb_id(Some(id))))
+}
+
+fn normalize_language(language: &str) -> Option<String> {
+    let language = language.trim().to_ascii_lowercase();
+    let normalized = match language.as_str() {
+        "ar" => "ara",
+        "bs" => "bos",
+        "bg" => "bul",
+        "ca" => "cat",
+        "zh" | "zho" => "chi",
+        "hr" => "hrv",
+        "cs" | "ces" => "cze",
+        "da" => "dan",
+        "nl" | "nld" => "dut",
+        "en" => "eng",
+        "et" => "est",
+        "fi" => "fin",
+        "fr" | "fra" => "fre",
+        "de" | "deu" => "ger",
+        "el" | "ell" => "gre",
+        "he" => "heb",
+        "hi" => "hin",
+        "hu" => "hun",
+        "is" => "ice",
+        "id" => "ind",
+        "it" => "ita",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "lv" => "lav",
+        "lt" => "lit",
+        "mk" => "mac",
+        "ms" => "may",
+        "no" => "nor",
+        "fa" | "fas" => "per",
+        "pl" => "pol",
+        "pt" => "por",
+        "pt-br" => "pob",
+        "ro" | "ron" => "rum",
+        "ru" => "rus",
+        "sr" | "srp" => "scc",
+        "si" => "sin",
+        "sk" | "slk" => "slo",
+        "es" => "spa",
+        "sv" => "swe",
+        "ta" => "tam",
+        "te" => "tel",
+        "th" => "tha",
+        "tr" => "tur",
+        "uk" => "ukr",
+        "ur" => "urd",
+        "vi" => "vie",
+        _ => language.as_str(),
+    };
+    LANGUAGES
+        .contains(&normalized)
+        .then(|| normalized.to_owned())
+}
+
+async fn download(
+    request: SubtitlePluginDownloadRequest,
+) -> Result<SubtitlePluginDownloadResponse, PluginError> {
+    let file_id: u64 = serde_json::from_str(&request.provider_file_id).map_err(|_| {
+        failure(
+            PluginErrorCode::Permanent,
+            "The OpenSubtitles file identifier is invalid.",
+        )
+    })?;
+    if file_id == 0 {
+        return Err(failure(
+            PluginErrorCode::Permanent,
+            "The OpenSubtitles file identifier is invalid.",
+        ));
+    }
+    let api_key = required_config("api_key")?;
+    let body = serde_json::to_vec(&DownloadRequest { file_id }).map_err(|_| {
+        failure(
+            PluginErrorCode::Permanent,
+            "The OpenSubtitles download request could not be encoded.",
+        )
+    })?;
+    let response = send_api("POST", api_url("download")?, body, &api_key).await?;
+    let response = require_success(response)?;
+    let link: DownloadLink = decode_json(&response.body)?;
+    let url = Url::parse(&link.link).map_err(|_| {
+        failure(
+            PluginErrorCode::Permanent,
+            "OpenSubtitles returned an invalid download link.",
+        )
+    })?;
+    let response = require_success(send_download(url).await?)?;
+    let content = decode_download(&response)?;
+    if content.is_empty() {
+        return Err(failure(
+            PluginErrorCode::Permanent,
+            "The OpenSubtitles subtitle file is empty or too large.",
+        ));
+    }
+    let filename = safe_filename(&link.file_name).ok_or_else(|| {
+        failure(
+            PluginErrorCode::Permanent,
+            "OpenSubtitles returned an invalid subtitle filename.",
+        )
+    })?;
+    let format = file_format(&filename).ok_or_else(|| {
+        failure(
+            PluginErrorCode::Permanent,
+            "OpenSubtitles returned an unsupported subtitle format.",
+        )
+    })?;
+    Ok(SubtitlePluginDownloadResponse {
+        content_base64: STANDARD.encode(content),
+        format,
+        filename: Some(filename),
+        content_type: None,
+    })
+}
+
+fn decode_download(response: &PluginHttpResponse) -> Result<Vec<u8>, PluginError> {
+    let encoding = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .map_or("", |(_, value)| value.trim());
+    if !matches!(
+        encoding.to_ascii_lowercase().as_str(),
+        "" | "identity" | "gzip"
+    ) {
+        return Err(failure(
+            PluginErrorCode::Permanent,
+            "OpenSubtitles returned an unsupported compressed subtitle.",
+        ));
+    }
+    if response.body.starts_with(&[0x1f, 0x8b]) {
+        let mut content = Vec::new();
+        GzDecoder::new(response.body.as_slice())
+            .take(MAX_SUBTITLE_BYTES as u64 + 1)
+            .read_to_end(&mut content)
+            .map_err(|_| {
+                failure(
+                    PluginErrorCode::Permanent,
+                    "OpenSubtitles returned an invalid gzip subtitle.",
+                )
+            })?;
+        if content.len() > MAX_SUBTITLE_BYTES {
+            return Err(failure(
+                PluginErrorCode::Permanent,
+                "The OpenSubtitles subtitle file was too large.",
+            ));
+        }
+        Ok(content)
+    } else if response.body.starts_with(b"PK\x03\x04") {
+        Err(failure(
+            PluginErrorCode::Permanent,
+            "OpenSubtitles returned an unsupported ZIP subtitle archive.",
+        ))
+    } else if response.body.len() > MAX_SUBTITLE_BYTES {
+        Err(failure(
+            PluginErrorCode::Permanent,
+            "The OpenSubtitles subtitle file was too large.",
+        ))
+    } else {
+        Ok(response.body.clone())
+    }
+}
+
+#[derive(Serialize)]
+struct DownloadRequest {
+    file_id: u64,
+}
+
+#[derive(Deserialize)]
+struct DownloadLink {
+    link: String,
+    file_name: String,
+}
+
+fn safe_filename(file_name: &str) -> Option<String> {
+    let basename = file_name
+        .rsplit(|character| matches!(character, '/' | '\\'))
+        .next()?;
+    let filename = basename
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(255)
+        .collect::<String>();
+    (!filename.trim().is_empty()).then_some(filename)
+}
+
+fn file_format(file_name: &str) -> Option<String> {
+    file_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .filter(|extension| matches!(extension.as_str(), "srt" | "ass" | "ssa" | "vtt" | "sub"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    #[test]
+    fn normalizes_opensubtitles_imdb_ids() {
+        assert_eq!(imdb_id(Some("tt1234567")).as_deref(), Some("1234567"));
+        assert_eq!(imdb_id(Some("1234567")).as_deref(), Some("1234567"));
+        assert_eq!(imdb_id(Some("ttinvalid")), None);
+        assert_eq!(imdb_id(None), None);
+    }
+
+    #[test]
+    fn selects_only_supported_subtitle_formats() {
+        assert_eq!(file_format("movie.SRT").as_deref(), Some("srt"));
+        assert_eq!(file_format("episode.ass").as_deref(), Some("ass"));
+        assert_eq!(file_format("download.bin"), None);
+    }
+
+    #[test]
+    fn strips_paths_and_control_characters_from_download_names() {
+        assert_eq!(
+            safe_filename(r"..\folder/movie.srt").as_deref(),
+            Some("movie.srt")
+        );
+        assert_eq!(safe_filename("  \n"), None);
+    }
+
+    #[test]
+    fn maps_api_search_entries_to_scryer_candidates() {
+        let entry: SearchEntry = serde_json::from_str(
+            r#"{
+                "attributes": {
+                    "language": "eng",
+                    "release": "WEB-1080p",
+                    "download_count": 42,
+                    "hearing_impaired": true,
+                    "files": [{"file_id": 1234, "file_name": "movie.srt"}],
+                    "feature_details": {"imdb_id": 1234567}
+                }
+            }"#,
+        )
+        .unwrap();
+        let request: SubtitlePluginSearchRequest = serde_json::from_value(serde_json::json!({
+            "title": "Movie",
+            "title_aliases": [],
+            "year": 2024,
+            "imdb_id": "tt1234567",
+            "series_imdb_id": null,
+            "season": null,
+            "episode": null,
+            "media_kind": "movie",
+            "languages": ["eng"]
+        }))
+        .unwrap();
+        let candidates = candidates(entry, &request);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].provider_file_id, "1234");
+        assert_eq!(candidates[0].language, "eng");
+        assert!(candidates[0].hearing_impaired);
+        assert_eq!(candidates[0].download_count, Some(42));
+        assert_eq!(
+            candidates[0].match_hints[0].kind,
+            SubtitleMatchHintKind::ImdbId
+        );
+    }
+
+    #[test]
+    fn maps_every_file_in_a_multi_file_search_result() {
+        let entry: SearchEntry = serde_json::from_str(
+            r#"{
+                "attributes": {
+                    "language": "en",
+                    "files": [
+                        {"file_id": 11, "file_name": "movie.srt"},
+                        {"file_id": 12, "file_name": "movie.ass"}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let request: SubtitlePluginSearchRequest = serde_json::from_value(serde_json::json!({
+            "title": "Movie",
+            "media_kind": "movie"
+        }))
+        .unwrap();
+        let candidates = candidates(entry, &request);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].provider_file_id, "11");
+        assert_eq!(candidates[1].provider_file_id, "12");
+        assert_eq!(candidates[0].language, "eng");
+    }
+
+    #[test]
+    fn builds_hash_and_episode_search_parameters() {
+        let request: SubtitlePluginSearchRequest = serde_json::from_value(serde_json::json!({
+            "title": "Example",
+            "media_kind": "episode",
+            "file_hash": "0011223344556677",
+            "series_imdb_id": "tt1234567",
+            "season": 2,
+            "episode": 5,
+            "languages": ["eng", "spa"]
+        }))
+        .unwrap();
+        let url = search_url(&request).unwrap().unwrap();
+        let parameters = url.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(parameters.get("moviehash").unwrap(), "0011223344556677");
+        assert_eq!(parameters.get("parent_imdb_id").unwrap(), "1234567");
+        assert_eq!(parameters.get("season_number").unwrap(), "2");
+        assert_eq!(parameters.get("episode_number").unwrap(), "5");
+        assert_eq!(parameters.get("languages").unwrap(), "eng,spa");
+    }
+
+    #[test]
+    fn normalizes_common_two_letter_language_codes() {
+        assert_eq!(normalize_language("en").as_deref(), Some("eng"));
+        assert_eq!(normalize_language("pt-BR").as_deref(), Some("pob"));
+        assert_eq!(normalize_language("unknown"), None);
+    }
+
+    #[test]
+    fn decodes_gzip_subtitle_responses() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"1\n00:00:01,000 --> 00:00:02,000\nHello\n")
+            .unwrap();
+        let response = PluginHttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: encoder.finish().unwrap(),
+        };
+        assert_eq!(
+            decode_download(&response).unwrap(),
+            b"1\n00:00:01,000 --> 00:00:02,000\nHello\n"
+        );
+    }
+}
