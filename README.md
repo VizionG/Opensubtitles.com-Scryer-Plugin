@@ -12,14 +12,16 @@ rules still apply. It is not the official Scryer OpenSubtitles provider.
 2. Build the plugin, then compress the WASM component with `zstd`, or download
    a release asset if one has been published.
 3. In Scryer, go to **Settings → Plugins** and upload the `.wasm.zst` file.
-4. In **Settings → Subtitles**, add the **OpenSubs Community** provider and enter
-   the API key.
+4. In **Settings → Subtitles**, add the **OpenSubs Community** provider and
+   enter your API key, OpenSubtitles username, and OpenSubtitles password.
 5. Enable the provider for movies and/or series and choose the subtitle
    languages you want.
 
-The API key is configured in Scryer, not embedded in the plugin. Search and
-download requests use the official API key flow; the plugin does not automate
-account creation, rotate keys, or evade service allowances.
+Credentials are configured in Scryer, not embedded in the plugin. The plugin
+uses the API key and account credentials to obtain a short-lived bearer token,
+which it caches in Scryer's plugin state. It never stores the account password
+or API key in plugin state, automates account creation, rotates keys, or evades
+service allowances.
 
 ## Build in GitHub Actions
 

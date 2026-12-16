@@ -33,7 +33,9 @@ scryer_plugin_pdk::scryer_subtitle_component_main!(
 );
 
 const API_BASE: &str = "https://api.opensubtitles.com/api/v1/";
-const USER_AGENT: &str = concat!("scryer-opensubs/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("OpenSubs Community v", env!("CARGO_PKG_VERSION"));
+const SESSION_STATE_KEY: &str = "opensubs.session";
+const SESSION_CACHE_MS: u64 = 10 * 60 * 1_000;
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 400;
@@ -56,13 +58,29 @@ fn descriptor() -> PluginDescriptor {
         provider: ProviderDescriptor::Subtitle(SubtitleDescriptor {
             provider_type: "opensubs".into(),
             provider_aliases: vec![],
-            config_fields: vec![ConfigFieldDef {
-                key: "api_key".into(),
-                label: "OpenSubtitles API key".into(),
-                field_type: ConfigFieldType::Password,
-                required: true,
-                ..Default::default()
-            }],
+            config_fields: vec![
+                ConfigFieldDef {
+                    key: "api_key".into(),
+                    label: "OpenSubtitles API key".into(),
+                    field_type: ConfigFieldType::Password,
+                    required: true,
+                    ..Default::default()
+                },
+                ConfigFieldDef {
+                    key: "username".into(),
+                    label: "OpenSubtitles username".into(),
+                    field_type: ConfigFieldType::String,
+                    required: true,
+                    ..Default::default()
+                },
+                ConfigFieldDef {
+                    key: "password".into(),
+                    label: "OpenSubtitles password".into(),
+                    field_type: ConfigFieldType::Password,
+                    required: true,
+                    ..Default::default()
+                },
+            ],
             default_base_url: None,
             allowed_hosts: [
                 "api.opensubtitles.com",
@@ -154,22 +172,95 @@ fn required_config(key: &str) -> Result<String, PluginError> {
     runtime::config_get(key)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
-            failure(
-                PluginErrorCode::InvalidConfig,
-                "OpenSubtitles requires an API key.",
-            )
+            let message = match key {
+                "api_key" => "OpenSubtitles requires an API key.",
+                "username" => "OpenSubtitles requires an account username.",
+                "password" => "OpenSubtitles requires an account password.",
+                _ => "An OpenSubtitles configuration value is missing.",
+            };
+            failure(PluginErrorCode::InvalidConfig, message)
         })
 }
 
 async fn validate_config() -> Result<(), PluginError> {
-    let response = send_api(
-        "GET",
-        api_url("infos/languages")?,
-        Vec::new(),
-        &required_config("api_key")?,
-    )
-    .await?;
-    require_success(response).map(|_| ())
+    login().await.map(|_| ())
+}
+
+#[derive(Deserialize, Serialize)]
+struct CachedSession {
+    username: String,
+    token: String,
+    expires_at_ms: u64,
+}
+
+fn cached_session(username: &str) -> Option<CachedSession> {
+    let bytes = runtime::state_get(SESSION_STATE_KEY)?;
+    let session: CachedSession = serde_json::from_slice(&bytes).ok()?;
+    (session.username == username
+        && session.expires_at_ms > runtime::wall_now_ms().saturating_add(30_000))
+    .then_some(session)
+}
+
+fn clear_session(token: &str) {
+    let Some(previous) = runtime::state_get(SESSION_STATE_KEY) else {
+        return;
+    };
+    if serde_json::from_slice::<CachedSession>(&previous)
+        .is_ok_and(|session| session.token == token)
+    {
+        runtime::state_cas(SESSION_STATE_KEY, Some(previous), None);
+    }
+}
+
+async fn login() -> Result<String, PluginError> {
+    let api_key = required_config("api_key")?;
+    let username = required_config("username")?.trim().to_owned();
+    let password = required_config("password")?;
+    if let Some(session) = cached_session(&username) {
+        return Ok(session.token);
+    }
+    let body = serde_json::to_vec(&LoginRequest { username, password }).map_err(|_| {
+        failure(
+            PluginErrorCode::Permanent,
+            "The OpenSubtitles login request could not be encoded.",
+        )
+    })?;
+    let response = send_api("POST", api_url("login")?, body, &api_key, None).await?;
+    if matches!(response.status, 401 | 403) {
+        return Err(failure(
+            PluginErrorCode::AuthFailed,
+            "OpenSubtitles rejected the API key, username, or password.",
+        ));
+    }
+    let response = require_success(response)?;
+    let login: LoginResponse = decode_json(&response.body)?;
+    if login.token.trim().is_empty() || login.token.len() > 8_192 {
+        return Err(failure(
+            PluginErrorCode::AuthFailed,
+            "OpenSubtitles returned an invalid sign-in token.",
+        ));
+    }
+    let session = CachedSession {
+        username: required_config("username")?.trim().to_owned(),
+        token: login.token.clone(),
+        expires_at_ms: runtime::wall_now_ms().saturating_add(SESSION_CACHE_MS),
+    };
+    if let Ok(encoded) = serde_json::to_vec(&session) {
+        let previous = runtime::state_get(SESSION_STATE_KEY);
+        runtime::state_cas(SESSION_STATE_KEY, previous, Some(encoded));
+    }
+    Ok(login.token)
+}
+
+#[derive(Serialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct LoginResponse {
+    token: String,
 }
 
 fn api_url(path: &str) -> Result<Url, PluginError> {
@@ -188,6 +279,7 @@ async fn send_api(
     url: Url,
     body: Vec<u8>,
     api_key: &str,
+    token: Option<&str>,
 ) -> Result<PluginHttpResponse, PluginError> {
     let mut headers = BTreeMap::from([
         ("accept".into(), "application/json".into()),
@@ -196,6 +288,9 @@ async fn send_api(
     ]);
     if !body.is_empty() {
         headers.insert("content-type".into(), "application/json".into());
+    }
+    if let Some(token) = token {
+        headers.insert("authorization".into(), format!("Bearer {token}"));
     }
     runtime::http(PluginHttpRequest {
         url: url.into(),
@@ -210,6 +305,22 @@ async fn send_api(
             "The OpenSubtitles HTTPS request failed.",
         )
     })
+}
+
+async fn authenticated_api_request(
+    method: &str,
+    url: Url,
+    body: Vec<u8>,
+) -> Result<PluginHttpResponse, PluginError> {
+    let api_key = required_config("api_key")?;
+    let token = login().await?;
+    let response = send_api(method, url.clone(), body.clone(), &api_key, Some(&token)).await?;
+    if response.status != 401 {
+        return Ok(response);
+    }
+    clear_session(&token);
+    let refreshed_token = login().await?;
+    send_api(method, url, body, &api_key, Some(&refreshed_token)).await
 }
 
 async fn send_download(url: Url) -> Result<PluginHttpResponse, PluginError> {
@@ -299,8 +410,7 @@ async fn search(
     let Some(url) = search_url(request)? else {
         return Ok(SubtitlePluginSearchResponse::default());
     };
-    let api_key = required_config("api_key")?;
-    let response = send_api("GET", url, Vec::new(), &api_key).await?;
+    let response = authenticated_api_request("GET", url, Vec::new()).await?;
     let response = require_success(response)?;
     let found: SearchResponse = decode_json(&response.body)?;
     let results = found
@@ -595,14 +705,13 @@ async fn download(
             "The OpenSubtitles file identifier is invalid.",
         ));
     }
-    let api_key = required_config("api_key")?;
     let body = serde_json::to_vec(&DownloadRequest { file_id }).map_err(|_| {
         failure(
             PluginErrorCode::Permanent,
             "The OpenSubtitles download request could not be encoded.",
         )
     })?;
-    let response = send_api("POST", api_url("download")?, body, &api_key).await?;
+    let response = authenticated_api_request("POST", api_url("download")?, body).await?;
     let response = require_success(response)?;
     let link: DownloadLink = decode_json(&response.body)?;
     let url = Url::parse(&link.link).map_err(|_| {
@@ -729,6 +838,14 @@ mod tests {
         assert_eq!(imdb_id(Some("1234567")).as_deref(), Some("1234567"));
         assert_eq!(imdb_id(Some("ttinvalid")), None);
         assert_eq!(imdb_id(None), None);
+    }
+
+    #[test]
+    fn parses_the_authenticated_login_token_response() {
+        let response: LoginResponse =
+            serde_json::from_str(r#"{"token":"test-token","user":{"user_id":42},"status":200}"#)
+                .unwrap();
+        assert_eq!(response.token, "test-token");
     }
 
     #[test]
