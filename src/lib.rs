@@ -420,32 +420,84 @@ async fn search(
     let Some(url) = search_url(request)? else {
         return Ok(SubtitlePluginSearchResponse::default());
     };
-    let response = authenticated_api_request("GET", url, Vec::new()).await?;
-    let response = require_success(response)?;
-    let found: SearchResponse = decode_json(&response.body)?;
-    let results = found
-        .data
-        .into_iter()
-        .flat_map(|subtitle| candidates(subtitle, request))
-        .collect();
+    let results = search_candidates(&url, request).await?;
+    if !results.is_empty() {
+        return Ok(SubtitlePluginSearchResponse { results });
+    }
+
+    let Some(fallback_url) = title_search_url(request)? else {
+        return Ok(SubtitlePluginSearchResponse { results });
+    };
+    if fallback_url == url {
+        return Ok(SubtitlePluginSearchResponse { results });
+    }
+
+    let results = search_candidates(&fallback_url, request).await?;
     Ok(SubtitlePluginSearchResponse { results })
 }
 
+async fn search_candidates(
+    url: &Url,
+    request: &SubtitlePluginSearchRequest,
+) -> Result<Vec<SubtitlePluginCandidate>, PluginError> {
+    let response = authenticated_api_request("GET", url.clone(), Vec::new()).await?;
+    let response = require_success(response)?;
+    let found: SearchResponse = decode_json(&response.body)?;
+    Ok(found
+        .data
+        .into_iter()
+        .flat_map(|subtitle| candidates(subtitle, request))
+        .collect())
+}
+
 fn search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, PluginError> {
+    build_search_url(request, true)
+}
+
+fn title_search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, PluginError> {
+    build_search_url(request, false)
+}
+
+fn build_search_url(
+    request: &SubtitlePluginSearchRequest,
+    use_exact_identifiers: bool,
+) -> Result<Option<Url>, PluginError> {
     let title = request.title.trim();
     if title.len() > MAX_QUERY_BYTES {
         return Ok(None);
     }
-    let movie_hash = request
-        .file_hash
-        .as_deref()
-        .map(str::trim)
-        .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase);
-    let imdb = match request.media_kind {
-        SubtitleQueryMediaKind::Movie => imdb_id(request.imdb_id.as_deref()),
-        SubtitleQueryMediaKind::Episode => imdb_id(request.series_imdb_id.as_deref()),
-    };
+    let movie_hash = use_exact_identifiers
+        .then(|| {
+            request
+                .file_hash
+                .as_deref()
+                .map(str::trim)
+                .filter(|hash| {
+                    hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .map(str::to_ascii_lowercase)
+        })
+        .flatten();
+    let imdb = use_exact_identifiers
+        .then(|| match request.media_kind {
+            SubtitleQueryMediaKind::Movie => imdb_id(request.imdb_id.as_deref()),
+            SubtitleQueryMediaKind::Episode => imdb_id(request.series_imdb_id.as_deref()),
+        })
+        .flatten();
+    let mut languages = request
+        .languages
+        .iter()
+        .filter_map(|language| normalize_language(language))
+        .collect::<Vec<_>>();
+    if languages.iter().any(|language| language == "por") {
+        languages.push("pob".into());
+    }
+    if languages.iter().any(|language| language == "pob") {
+        languages.push("por".into());
+    }
+    languages.sort_unstable();
+    languages.dedup();
+    let languages = languages.join(",");
     let has_episode_number = request.media_kind == SubtitleQueryMediaKind::Episode
         && (request.season.is_some() || request.episode.is_some());
     if title.is_empty() && movie_hash.is_none() && imdb.is_none() && !has_episode_number {
@@ -453,18 +505,10 @@ fn search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, Plug
     }
     let mut url = api_url("subtitles")?;
     let mut parameters = Vec::new();
-    let languages = request
-        .languages
-        .iter()
-        .filter_map(|language| normalize_language(language))
-        .collect::<Vec<_>>()
-        .join(",");
     if !languages.is_empty() {
         parameters.push(("languages", languages));
     }
-    // OpenSubtitles recommends exact IMDb lookups without a text query; combining
-    // both can over-constrain the search and suppress otherwise valid results.
-    if !title.is_empty() && imdb.is_none() {
+    if !title.is_empty() && (imdb.is_none() || !use_exact_identifiers) {
         parameters.push(("query", title.to_lowercase()));
     }
     if let Some(hash) = movie_hash {
@@ -490,7 +534,7 @@ fn search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, Plug
             parameters.push(("type", "episode".into()));
         }
     }
-    if let Some(year) = request.year.filter(|year| *year > 0) {
+    if use_exact_identifiers && let Some(year) = request.year.filter(|year| *year > 0) {
         parameters.push(("year", year.to_string()));
     }
     parameters.sort_unstable_by(|left, right| left.0.cmp(right.0));
@@ -991,6 +1035,29 @@ mod tests {
         let url = search_url(&request).unwrap().unwrap();
         let parameters = url.query_pairs().collect::<BTreeMap<_, _>>();
         assert_eq!(parameters.get("query").unwrap(), "the matrix");
+    }
+
+    #[test]
+    fn title_fallback_drops_exact_identifiers_and_year() {
+        let request: SubtitlePluginSearchRequest = serde_json::from_value(serde_json::json!({
+            "title": "The Only Living Pickpocket In New York",
+            "media_kind": "movie",
+            "file_hash": "0011223344556677",
+            "imdb_id": "tt1234567",
+            "year": 2026,
+            "languages": ["por"]
+        }))
+        .unwrap();
+        let url = title_search_url(&request).unwrap().unwrap();
+        let parameters = url.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            parameters.get("query").unwrap(),
+            "the only living pickpocket in new york"
+        );
+        assert_eq!(parameters.get("languages").unwrap(), "pob,por");
+        assert!(!parameters.contains_key("moviehash"));
+        assert!(!parameters.contains_key("imdb_id"));
+        assert!(!parameters.contains_key("year"));
     }
 
     #[test]
