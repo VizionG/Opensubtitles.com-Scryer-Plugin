@@ -32,7 +32,9 @@ service allowances.
 The plugin emits debug diagnostics for API request status, search criteria and
 result counts, session-cache use, and completed downloads. Search titles are
 redacted; credentials, authorization tokens, and response bodies are not
-logged. View Scryer's plugin logs or include diagnostics after one failed
+logged. Failed operations also attach safe status, transport, or parse details
+to the structured plugin error, following Scryer's built-in OpenSubtitles
+provider. View Scryer's plugin logs or include diagnostics after one failed
 search to troubleshoot provider behavior.
 
 ## Build in GitHub Actions

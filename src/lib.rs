@@ -181,6 +181,16 @@ fn failure(code: PluginErrorCode, message: &'static str) -> PluginError {
     plugin_error(code, message).build()
 }
 
+fn failure_with_debug(
+    code: PluginErrorCode,
+    public_message: &'static str,
+    debug_message: impl std::fmt::Display,
+) -> PluginError {
+    plugin_error(code, public_message)
+        .debug(debug_message)
+        .build()
+}
+
 fn log_event(level: LogLevel, message: impl AsRef<str>) {
     log::log(level, &format!("opensubs: {}", message.as_ref()));
 }
@@ -209,7 +219,11 @@ fn required_config(key: &str) -> Result<String, PluginError> {
                 "password" => "OpenSubtitles requires an account password.",
                 _ => "An OpenSubtitles configuration value is missing.",
             };
-            Err(failure(PluginErrorCode::InvalidConfig, message))
+            Err(failure_with_debug(
+                PluginErrorCode::InvalidConfig,
+                message,
+                format!("required config field '{key}' is missing or blank"),
+            ))
         }
     }
 }
@@ -293,7 +307,11 @@ fn login_rejection(status: u16) -> Option<PluginError> {
         }
         _ => return None,
     };
-    Some(failure(PluginErrorCode::AuthFailed, message))
+    Some(failure_with_debug(
+        PluginErrorCode::AuthFailed,
+        message,
+        format!("OpenSubtitles login returned HTTP {status}"),
+    ))
 }
 
 #[derive(Serialize)]
@@ -356,14 +374,13 @@ async fn send_api(
             );
             Ok(response)
         }
-        Err(_) => {
-            log_event(
-                LogLevel::Warn,
-                format!("HTTP {method} {path} failed at the transport layer"),
-            );
-            Err(failure(
+        Err(error) => {
+            let detail = format!("HTTP {method} {path} transport failure: {error}");
+            log_event(LogLevel::Warn, &detail);
+            Err(failure_with_debug(
                 PluginErrorCode::Temporary,
                 "The OpenSubtitles HTTPS request failed.",
+                detail,
             ))
         }
     }
@@ -419,14 +436,13 @@ async fn send_download(url: Url) -> Result<PluginHttpResponse, PluginError> {
             );
             Ok(response)
         }
-        Err(_) => {
-            log_event(
-                LogLevel::Warn,
-                "subtitle file download failed at the transport layer",
-            );
-            Err(failure(
+        Err(error) => {
+            let detail = format!("subtitle file download transport failure: {error}");
+            log_event(LogLevel::Warn, &detail);
+            Err(failure_with_debug(
                 PluginErrorCode::Temporary,
                 "The OpenSubtitles download request failed.",
+                detail,
             ))
         }
     }
@@ -440,9 +456,10 @@ fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, P
                 LogLevel::Warn,
                 format!("OpenSubtitles returned HTTP {}", response.status),
             );
-            Err(failure(
+            Err(failure_with_debug(
                 PluginErrorCode::AuthFailed,
                 "OpenSubtitles rejected the API key or request.",
+                format!("OpenSubtitles returned HTTP {}", response.status),
             ))
         }
         429 => {
@@ -461,6 +478,7 @@ fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, P
                 PluginErrorCode::RateLimited,
                 "OpenSubtitles rate-limited this request.",
             )
+            .debug(format!("HTTP 429; retry_after_seconds={seconds}"))
             .retry_after_seconds(seconds)
             .build())
         }
@@ -469,9 +487,10 @@ fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, P
                 LogLevel::Warn,
                 format!("OpenSubtitles returned HTTP {}", response.status),
             );
-            Err(failure(
+            Err(failure_with_debug(
                 PluginErrorCode::UpstreamUnavailable,
                 "The OpenSubtitles API is temporarily unavailable.",
+                format!("OpenSubtitles returned HTTP {}", response.status),
             ))
         }
         _ => {
@@ -479,9 +498,10 @@ fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, P
                 LogLevel::Warn,
                 format!("OpenSubtitles returned HTTP {}", response.status),
             );
-            Err(failure(
+            Err(failure_with_debug(
                 PluginErrorCode::Permanent,
                 "OpenSubtitles rejected the request or the account allowance is unavailable.",
+                format!("OpenSubtitles returned HTTP {}", response.status),
             ))
         }
     }
@@ -489,15 +509,20 @@ fn require_success(response: PluginHttpResponse) -> Result<PluginHttpResponse, P
 
 fn decode_json<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, PluginError> {
     if data.len() > MAX_JSON_BYTES {
-        return Err(failure(
+        return Err(failure_with_debug(
             PluginErrorCode::Permanent,
             "The OpenSubtitles API response was too large.",
+            format!(
+                "OpenSubtitles response exceeded {MAX_JSON_BYTES} bytes (actual {})",
+                data.len()
+            ),
         ));
     }
-    serde_json::from_slice(data).map_err(|_| {
-        failure(
+    serde_json::from_slice(data).map_err(|error| {
+        failure_with_debug(
             PluginErrorCode::Temporary,
             "OpenSubtitles returned an unexpected response.",
+            format!("OpenSubtitles JSON response parse failed: {error}"),
         )
     })
 }
@@ -1014,6 +1039,10 @@ mod tests {
     fn reports_login_authentication_and_api_authorization_separately() {
         let unauthorized = login_rejection(401).unwrap();
         assert!(unauthorized.public_message.contains("HTTP 401"));
+        assert_eq!(
+            unauthorized.debug_message.as_deref(),
+            Some("OpenSubtitles login returned HTTP 401")
+        );
         assert!(
             unauthorized
                 .public_message
@@ -1025,6 +1054,22 @@ mod tests {
         assert!(forbidden.public_message.contains("API key and User-Agent"));
 
         assert!(login_rejection(500).is_none());
+    }
+
+    #[test]
+    fn includes_retry_timing_in_rate_limit_debug_details() {
+        let response = PluginHttpResponse {
+            status: 429,
+            headers: BTreeMap::from([("retry-after".into(), "17".into())]),
+            body: Vec::new(),
+        };
+        let error = require_success(response).unwrap_err();
+
+        assert_eq!(error.retry_after_seconds, Some(17));
+        assert_eq!(
+            error.debug_message.as_deref(),
+            Some("HTTP 429; retry_after_seconds=17")
+        );
     }
 
     #[test]
