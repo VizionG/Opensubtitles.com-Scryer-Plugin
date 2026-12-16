@@ -39,6 +39,7 @@ const SESSION_CACHE_MS: u64 = 10 * 60 * 1_000;
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 400;
+const MAX_TITLE_FALLBACKS: usize = 4;
 const LANGUAGES: &[&str] = &[
     "ara", "bos", "bul", "cat", "chi", "hrv", "cze", "dan", "dut", "eng", "est", "fin", "fre",
     "ger", "gre", "heb", "hin", "hun", "ice", "ind", "ita", "jpn", "kor", "lav", "lit", "mac",
@@ -417,23 +418,27 @@ fn imdb_id(id: Option<&str>) -> Option<String> {
 async fn search(
     request: &SubtitlePluginSearchRequest,
 ) -> Result<SubtitlePluginSearchResponse, PluginError> {
-    let Some(url) = search_url(request)? else {
-        return Ok(SubtitlePluginSearchResponse::default());
-    };
-    let results = search_candidates(&url, request).await?;
-    if !results.is_empty() {
-        return Ok(SubtitlePluginSearchResponse { results });
+    let mut attempted_urls = Vec::new();
+    if let Some(url) = search_url(request)? {
+        attempted_urls.push(url.clone());
+        let results = search_candidates(&url, request).await?;
+        if !results.is_empty() {
+            return Ok(SubtitlePluginSearchResponse { results });
+        }
     }
 
-    let Some(fallback_url) = title_search_url(request)? else {
-        return Ok(SubtitlePluginSearchResponse { results });
-    };
-    if fallback_url == url {
-        return Ok(SubtitlePluginSearchResponse { results });
+    for url in title_search_urls(request)? {
+        if attempted_urls.contains(&url) {
+            continue;
+        }
+        attempted_urls.push(url.clone());
+        let results = search_candidates(&url, request).await?;
+        if !results.is_empty() {
+            return Ok(SubtitlePluginSearchResponse { results });
+        }
     }
 
-    let results = search_candidates(&fallback_url, request).await?;
-    Ok(SubtitlePluginSearchResponse { results })
+    Ok(SubtitlePluginSearchResponse::default())
 }
 
 async fn search_candidates(
@@ -451,18 +456,40 @@ async fn search_candidates(
 }
 
 fn search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, PluginError> {
-    build_search_url(request, true)
+    build_search_url(request, true, request.title.trim())
 }
 
-fn title_search_url(request: &SubtitlePluginSearchRequest) -> Result<Option<Url>, PluginError> {
-    build_search_url(request, false)
+fn title_search_urls(request: &SubtitlePluginSearchRequest) -> Result<Vec<Url>, PluginError> {
+    let mut urls = Vec::new();
+    let mut seen_titles = Vec::new();
+    for title in std::iter::once(request.title.as_str())
+        .chain(request.title_candidates.iter().map(String::as_str))
+        .chain(request.title_aliases.iter().map(String::as_str))
+    {
+        let title = title.trim();
+        if title.is_empty() || title.len() > MAX_QUERY_BYTES {
+            continue;
+        }
+        let normalized = title.to_ascii_lowercase();
+        if seen_titles.contains(&normalized) {
+            continue;
+        }
+        seen_titles.push(normalized);
+        if let Some(url) = build_search_url(request, false, title)? {
+            urls.push(url);
+        }
+        if urls.len() >= MAX_TITLE_FALLBACKS {
+            break;
+        }
+    }
+    Ok(urls)
 }
 
 fn build_search_url(
     request: &SubtitlePluginSearchRequest,
     use_exact_identifiers: bool,
+    title: &str,
 ) -> Result<Option<Url>, PluginError> {
-    let title = request.title.trim();
     if title.len() > MAX_QUERY_BYTES {
         return Ok(None);
     }
@@ -1048,7 +1075,7 @@ mod tests {
             "languages": ["por"]
         }))
         .unwrap();
-        let url = title_search_url(&request).unwrap().unwrap();
+        let url = title_search_urls(&request).unwrap().remove(0);
         let parameters = url.query_pairs().collect::<BTreeMap<_, _>>();
         assert_eq!(
             parameters.get("query").unwrap(),
@@ -1058,6 +1085,59 @@ mod tests {
         assert!(!parameters.contains_key("moviehash"));
         assert!(!parameters.contains_key("imdb_id"));
         assert!(!parameters.contains_key("year"));
+    }
+
+    #[test]
+    fn title_fallback_tries_scryer_title_candidates_and_aliases() {
+        let request: SubtitlePluginSearchRequest = serde_json::from_value(serde_json::json!({
+            "title": "Unmatched primary title",
+            "title_candidates": ["The Only Living Pickpocket in New York"],
+            "title_aliases": ["Alternate title"],
+            "media_kind": "movie",
+            "languages": ["pob"]
+        }))
+        .unwrap();
+        let urls = title_search_urls(&request).unwrap();
+        let queries = urls
+            .iter()
+            .map(|url| {
+                url.query_pairs()
+                    .find(|(name, _)| name == "query")
+                    .unwrap()
+                    .1
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            queries,
+            vec![
+                "unmatched primary title".to_owned(),
+                "the only living pickpocket in new york".to_owned(),
+                "alternate title".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn title_fallback_uses_candidates_when_the_primary_title_is_empty() {
+        let request: SubtitlePluginSearchRequest = serde_json::from_value(serde_json::json!({
+            "title": "",
+            "title_candidates": ["The Only Living Pickpocket in New York"],
+            "media_kind": "movie",
+            "languages": ["pob"]
+        }))
+        .unwrap();
+        assert!(search_url(&request).unwrap().is_none());
+        let urls = title_search_urls(&request).unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(
+            urls[0]
+                .query_pairs()
+                .find(|(name, _)| name == "query")
+                .unwrap()
+                .1,
+            "the only living pickpocket in new york"
+        );
     }
 
     #[test]
